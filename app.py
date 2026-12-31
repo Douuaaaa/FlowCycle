@@ -26,24 +26,109 @@ def read(name,**kwargs):
         if name in frame and isinstance(frame[name].dtype,pd.DatetimeTZDtype):
             frame[name]=frame[name].dt.tz_convert("America/New_York").dt.tz_localize(None)
     return frame
-def station_graph_dot(edges, central_ids):
-    """Sous-graphe orienté : seules les liaisons sélectionnées sont affichées."""
-    def quote(value):
-        return json.dumps(str(value),ensure_ascii=False)
-    stations_ids=set(edges.start_station_id) | set(edges.end_station_id)
-    max_weight=max(1,float(edges.weight.max()))
-    lines=['digraph flowcycle {',
-           'graph [rankdir=LR, bgcolor="white", pad="0.3", nodesep="0.45", ranksep="0.65"];',
-           'node [shape=circle, style=filled, fontname="Arial", fontsize=12, color="#16877b", fillcolor="#e3f4f0"];',
-           'edge [color="#64748b", fontcolor="#334155", fontname="Arial", fontsize=11, arrowsize=0.75];']
-    for sid in sorted(stations_ids):
-        style='fillcolor="#16877b", fontcolor="white"' if sid in central_ids else 'fillcolor="#e3f4f0", fontcolor="#143b42"'
-        lines.append(f'{quote(sid)} [label={quote(sid)}, {style}];')
-    for row in edges.itertuples(index=False):
-        weight=int(row.weight)
-        width=1+3*weight/max_weight
-        lines.append(f'{quote(row.start_station_id)} -> {quote(row.end_station_id)} [label={quote(weight)}, penwidth={width:.2f}];')
-    return "\n".join(lines+['}'])
+def station_network_payload(edges, metrics, labels):
+    """Visual layout only; centrality is read from Spark GraphX outputs."""
+    import numpy as np
+    ids=sorted(set(edges.start_station_id)|set(edges.end_station_id))
+    n=len(ids); index={sid:i for i,sid in enumerate(ids)}
+    rng=np.random.default_rng(42)
+    angles=np.linspace(0,2*np.pi,n,endpoint=False)
+    pos=np.column_stack((np.cos(angles),np.sin(angles)))+rng.normal(0,.13,(n,2))
+    src=np.array([index[s] for s in edges.start_station_id],dtype=int)
+    dst=np.array([index[s] for s in edges.end_station_id],dtype=int)
+    weights=edges.weight.to_numpy(dtype=float)
+    strength=.55+.45*np.log1p(weights)/max(1,np.log1p(weights).max())
+    k=1.8/max(1,np.sqrt(n))
+    for step in range(115):
+        delta=pos[:,None,:]-pos[None,:,:]
+        dist2=np.maximum((delta*delta).sum(axis=2),.0001)
+        forces=(delta*(k*k/dist2)[:,:,None]).sum(axis=1)
+        dif=pos[src]-pos[dst]
+        length=np.sqrt((dif*dif).sum(axis=1))
+        attractive=dif*(length*strength/k)[:,None]
+        np.add.at(forces,src,-attractive)
+        np.add.at(forces,dst,attractive)
+        forces-=.12*pos
+        norm=np.maximum(np.linalg.norm(forces,axis=1),1e-9)
+        temp=.12*(1-step/115)+.008
+        pos+=forces*(np.minimum(norm,temp)/norm)[:,None]
+        pos-=pos.mean(axis=0)
+    span=np.maximum(np.ptp(pos,axis=0),.001)
+    pos=pos/max(span)*1.7
+    m=metrics.set_index("station_id")
+    ranks=m.pagerank.reindex(ids) if "pagerank" in m else pd.Series(float("nan"),index=ids)
+    volume=(m.arrivals+m.departures).reindex(ids).fillna(0)
+    sizes=ranks.fillna(0) if ranks.notna().any() else volume
+    denom=max(float(sizes.max()),1e-9)
+    nodes=[]
+    for i,sid in enumerate(ids):
+        row=m.loc[sid] if sid in m.index else pd.Series({"arrivals":0,"departures":0})
+        arrivals=int(row.arrivals); departures=int(row.departures)
+        nodes.append({"id":sid,"name":str(labels.get(sid,sid)),"x":float(pos[i,0]),"y":float(pos[i,1]),
+                      "size":4+10*float(sizes.iloc[i]/denom)**.65,
+                      "rank":None if pd.isna(ranks.iloc[i]) else float(ranks.iloc[i]),
+                      "arrivals":arrivals,"departures":departures})
+    return {"nodes":nodes,"edges":[{"s":int(s),"t":int(t),"w":int(w)} for s,t,w in zip(src,dst,weights)]}
+
+
+def station_network_html(payload):
+    # Escape HTML-sensitive characters so station names cannot end the script tag.
+    safe=json.dumps(payload,ensure_ascii=True,allow_nan=False).replace("<","\\u003c").replace(">","\\u003e").replace("&","\\u0026")
+    return """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}body{margin:0;font:13px system-ui,sans-serif;color:#e3edf3;background:#101d2c}
+#panel{position:relative;height:650px;width:100%;overflow:hidden;border-radius:12px;background:radial-gradient(ellipse at 50% 45%,#1a3248,#101d2c 78%)}
+canvas{width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+.legend{position:absolute;top:15px;left:16px;background:#111e2ddd;border:1px solid #365166;border-radius:8px;padding:11px 13px;line-height:1.8;pointer-events:none}
+.dot{display:inline-block;width:10px;height:10px;border:1px solid #fff;border-radius:50%;margin-right:6px}
+#reset{position:absolute;right:14px;top:14px;border:1px solid #476176;background:#1c3145;color:white;border-radius:7px;padding:9px 12px;cursor:pointer}
+#tip{display:none;position:absolute;max-width:290px;padding:10px 12px;white-space:pre-line;pointer-events:none;background:#0b1725ed;color:#f3f8fa;border:1px solid #567384;border-radius:8px;box-shadow:0 4px 10px #0004;z-index:2}
+.hint{position:absolute;bottom:12px;left:15px;color:#afc4d4;pointer-events:none;font-size:12px}
+</style></head><body><div id="panel"><canvas id="graph" aria-label="Réseau des stations de vélo"></canvas>
+<div class="legend"><b>Flux du réseau complet</b><br><span class="dot" style="background:#39a7d6"></span>Départs ≥ arrivées<br><span class="dot" style="background:#f2aa57"></span>Arrivées > départs</div>
+<button id="reset">Réinitialiser la vue</button><div id="tip"></div>
+<div class="hint">Survol : détails · Clic : connexions et sens · Molette : zoom · Glisser : déplacer</div></div>
+<script>
+const data=__PAYLOAD__, nodes=data.nodes, edges=data.edges, panel=document.getElementById('panel'), canvas=document.getElementById('graph'), ctx=canvas.getContext('2d'), tip=document.getElementById('tip');
+let W=1,H=1,zoom=1,ox=0,oy=0,selected=-1,hover=-1,drag=null;
+const maxW=Math.max(1,...edges.map(e=>e.w)), fmt=n=>n.toLocaleString('fr-FR');
+function point(n){const scale=Math.min(W,H)*.48*zoom;return [W/2+ox+n.x*scale,H/2+oy+n.y*scale];}
+function draw(){
+ ctx.clearRect(0,0,W,H);const active=selected>=0?selected:hover;
+ for(const e of edges){const a=point(nodes[e.s]),b=point(nodes[e.t]),highlight=active>=0&&(e.s===active||e.t===active);
+  ctx.strokeStyle=highlight?'rgba(126,211,240,.90)':active>=0?'rgba(112,153,190,.075)':'rgba(137,182,226,.26)';
+  ctx.lineWidth=(highlight?1.5:.45)+1.25*Math.sqrt(e.w/maxW);
+  ctx.beginPath();
+  if(e.s===e.t){const r=nodes[e.s].size;ctx.arc(a[0]+r,a[1]-r,r,0,Math.PI*2);}
+  else{ctx.moveTo(...a);ctx.lineTo(...b);}ctx.stroke();
+  if(highlight&&e.s!==e.t){
+    const dx=b[0]-a[0],dy=b[1]-a[1],d=Math.hypot(dx,dy)||1;
+    const x=b[0]-dx/d*(nodes[e.t].size+2),y=b[1]-dy/d*(nodes[e.t].size+2),alpha=Math.atan2(dy,dx);
+    ctx.fillStyle='#9de3f5';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-8*Math.cos(alpha-.42),y-8*Math.sin(alpha-.42));ctx.lineTo(x-8*Math.cos(alpha+.42),y-8*Math.sin(alpha+.42));ctx.closePath();ctx.fill();
+  }
+ }
+ const neighbours=new Set(active<0?[]:[active]);if(active>=0)for(const e of edges){if(e.s===active)neighbours.add(e.t);if(e.t===active)neighbours.add(e.s);}
+ nodes.forEach((n,i)=>{const [x,y]=point(n);ctx.globalAlpha=active<0||neighbours.has(i)?1:.34;ctx.beginPath();ctx.arc(x,y,n.size,0,Math.PI*2);ctx.fillStyle=n.departures>=n.arrivals?'#39a7d6':'#f2aa57';ctx.fill();ctx.strokeStyle=i===active?'#ffffff':'#d0e7f7';ctx.lineWidth=i===active?2.8:1;ctx.stroke();ctx.globalAlpha=1;
+ if(i===active){ctx.font='600 12px system-ui';ctx.fillStyle='#f3f8ff';ctx.textAlign='center';ctx.fillText(n.id,x,y-n.size-8);}
+ });
+}
+function resize(){W=panel.clientWidth;H=panel.clientHeight;const d=window.devicePixelRatio||1;canvas.width=W*d;canvas.height=H*d;ctx.setTransform(d,0,0,d,0,0);draw();}
+function hit(x,y){let best=-1,dist=Infinity;nodes.forEach((n,i)=>{const p=point(n),d=Math.hypot(x-p[0],y-p[1]);if(d<=n.size+4&&d<dist){best=i;dist=d;}});return best;}
+function coords(e){const r=canvas.getBoundingClientRect();return [e.clientX-r.left,e.clientY-r.top];}
+canvas.addEventListener('pointermove',e=>{const [x,y]=coords(e);if(drag){ox=drag.ox+x-drag.x;oy=drag.oy+y-drag.y;tip.style.display='none';draw();return;}
+ const found=hit(x,y);if(found!==hover){hover=found;draw();}
+ if(found>=0){const n=nodes[found];tip.textContent=n.name+'\\nDéparts : '+fmt(n.departures)+' · Arrivées : '+fmt(n.arrivals)+'\\nPageRank : '+(n.rank===null?'non calculé':n.rank.toFixed(4));tip.style.display='block';tip.style.left=Math.max(3,Math.min(x+15,W-tip.offsetWidth-5))+'px';tip.style.top=Math.max(3,Math.min(y+12,H-tip.offsetHeight-5))+'px';}else tip.style.display='none';
+});
+canvas.addEventListener('pointerdown',e=>{const[x,y]=coords(e);drag={x,y,ox,oy};canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener('pointerup',e=>{if(!drag)return;const[x,y]=coords(e);if(Math.hypot(x-drag.x,y-drag.y)<5){const f=hit(x,y);selected=f===selected?-1:f;}drag=null;draw();});
+canvas.addEventListener('pointercancel',()=>{drag=null;});
+canvas.addEventListener('pointerleave',()=>{hover=-1;tip.style.display='none';draw();});
+canvas.addEventListener('wheel',e=>{e.preventDefault();const[x,y]=coords(e);const z=Math.max(.35,Math.min(7,zoom*Math.exp(-e.deltaY*.001)));ox=x-W/2-(x-W/2-ox)*z/zoom;oy=y-H/2-(y-H/2-oy)*z/zoom;zoom=z;draw();},{passive:false});
+function reset(){zoom=1;ox=0;oy=0;selected=-1;hover=-1;tip.style.display='none';draw();}
+document.getElementById('reset').addEventListener('click',reset);canvas.addEventListener('dblclick',reset);new ResizeObserver(resize).observe(panel);resize();
+</script></body></html>""".replace("__PAYLOAD__",safe)
+
 
 stations=read("stations").sort_values("trips",ascending=False)
 stations["label"]=stations.station_name+" ("+stations.start_station_id+")"
@@ -138,7 +223,7 @@ elif section=="Streaming":
     st.line_chart(b[["trips","alerts"]]);st.dataframe(b,use_container_width=True)
     if rows: st.bar_chart(pd.DataFrame(rows).groupby("start_station_id").trips.sum().sort_values(ascending=False).head(15))
 elif section=="Graphe":
-    st.subheader("Relations entre stations")
+    st.subheader("Analyse du réseau des stations · GraphX")
     e=read("edges")
     g=read("graph_metrics")
     if e.empty:
@@ -148,42 +233,57 @@ elif section=="Graphe":
     e["start_station_id"]=e.start_station_id.astype(str)
     e["end_station_id"]=e.end_station_id.astype(str)
     e=e[e.weight>0].sort_values("weight",ascending=False)
-    network,details=st.tabs(["Réseau graphique","Tableau et PageRank"])
+    if e.empty:
+        st.info("Aucune liaison avec un poids positif.")
+        st.stop()
+    outgoing=e.groupby("start_station_id").weight.sum().rename("departures")
+    incoming=e.groupby("end_station_id").weight.sum().rename("arrivals")
+    metrics=pd.concat([outgoing,incoming],axis=1).fillna(0)
+    metrics.index.name="station_id"
+    metrics=metrics.reset_index()
+    if not g.empty:
+        ranks=g[["station_id","pagerank"]].copy()
+        ranks["station_id"]=ranks.station_id.astype(str)
+        metrics=metrics.merge(ranks.drop_duplicates("station_id"),on="station_id",how="left")
+    metrics["volume"]=metrics.arrivals+metrics.departures
+    metrics=metrics.sort_values(["pagerank","volume"] if "pagerank" in metrics else ["volume"],ascending=False)
+    network,details=st.tabs(["Réseau interactif","Tableau et PageRank"])
     with network:
-        st.subheader("Réseau orienté des stations")
-        st.caption("Sous-graphe des liaisons les plus fréquentées du jeu complet. Les flèches indiquent le sens du trajet et leur épaisseur représente le volume. Le graphe n'est pas une carte géographique.")
-        ids=sorted(set(e.start_station_id)|set(e.end_station_id))
-        left,right=st.columns([2,1])
-        with left:
-            focus=st.selectbox("Station à explorer",[""]+ids,format_func=lambda x:labels.get(x,x) if x else "Toutes les stations")
-        with right:
-            limit=st.slider("Nombre maximal de liaisons",5,30,12)
-        include_loops=st.checkbox("Inclure les départs et retours à la même station",value=False)
-        selected=e if include_loops else e[e.start_station_id!=e.end_station_id]
+        st.caption("Les nœuds sont les stations et les arêtes représentent les trajets orientés. Le sous-graphe est extrait du jeu complet, pas des filtres historiques.")
+        a,b,c=st.columns([2,1,1])
+        with a:
+            focus=st.selectbox("Station à explorer",[""]+sorted(metrics.station_id.tolist()),format_func=lambda x:labels.get(x,x) if x else "Vue du réseau")
+        with b:
+            node_limit=st.select_slider("Stations maximum",[25,50,100,150,200,240,300],value=240)
+        with c:
+            edge_limit=st.select_slider("Liaisons maximum",[100,300,600,900,1200,1600],value=900)
+        include_loops=st.checkbox("Inclure les trajets revenant à leur station de départ",value=False)
+        candidate=e if include_loops else e[e.start_station_id!=e.end_station_id]
         if focus:
-            selected=selected[(selected.start_station_id==focus)|(selected.end_station_id==focus)]
-        selected=selected.head(limit)
+            incident=candidate[(candidate.start_station_id==focus)|(candidate.end_station_id==focus)]
+            neighbours=pd.concat([incident[["start_station_id","weight"]].rename(columns={"start_station_id":"neighbour"}),incident[["end_station_id","weight"]].rename(columns={"end_station_id":"neighbour"})])
+            neighbours=neighbours[neighbours.neighbour!=focus].groupby("neighbour").weight.sum().nlargest(node_limit-1)
+            chosen={focus}|set(neighbours.index)
+        else:
+            chosen=set(metrics.head(node_limit).station_id)
+        selected=candidate[candidate.start_station_id.isin(chosen)&candidate.end_station_id.isin(chosen)].head(edge_limit)
         if selected.empty:
             st.info("Aucune liaison ne correspond à ces filtres.")
         else:
-            central_ids=set() if g.empty else set(g.nlargest(15,"pagerank").station_id.astype(str))
-            shown_ids=set(selected.start_station_id)|set(selected.end_station_id)
-            c=st.columns(3)
-            c[0].metric("Stations affichées",len(shown_ids))
-            c[1].metric("Liaisons affichées",len(selected))
-            c[2].metric("Trajets représentés",f"{int(selected.weight.sum()):,}".replace(","," "))
-            if central_ids:
-                st.caption("Nœuds en vert foncé : stations parmi les 15 premiers scores PageRank calculés par GraphX sur le réseau complet.")
-            try:
-                import graphviz
-                st.graphviz_chart(station_graph_dot(selected,central_ids),use_container_width=True)
-            except ImportError:
-                st.warning("Installer Graphviz dans cet environnement : python -m pip install graphviz")
-            name_rows=[{"Station":sid,"Nom":labels.get(sid,sid)} for sid in sorted(shown_ids)]
-            with st.expander("Identifiants des stations affichées"):
-                st.dataframe(pd.DataFrame(name_rows),hide_index=True,use_container_width=True)
+            shown=set(selected.start_station_id)|set(selected.end_station_id)
+            cn=st.columns(4)
+            cn[0].metric("Nœuds (stations)",len(shown))
+            cn[1].metric("Arêtes orientées",len(selected))
+            cn[2].metric("Trajets représentés",f"{int(selected.weight.sum()):,}".replace(","," "))
+            cn[3].metric("Stations avec PageRank",int(metrics.loc[metrics.station_id.isin(shown),"pagerank"].notna().sum()) if "pagerank" in metrics else 0)
+            st.subheader("Graphe interactif des flux entre stations")
+            st.caption("Taille des nœuds : PageRank GraphX du réseau complet (volume total si PageRank absent). Couleur : balance entre arrivées et départs. Épaisseur des arêtes : nombre de trajets. Cliquer sur un nœud pour afficher le sens de ses liaisons.")
+            import streamlit.components.v1 as components
+            components.html(station_network_html(station_network_payload(selected,metrics,labels)),height=650,scrolling=False)
+            with st.expander("Stations affichées et métriques"):
+                st.dataframe(metrics[metrics.station_id.isin(shown)],hide_index=True,use_container_width=True)
         if g.empty:
-            st.info(f"Pour calculer la centralité GraphX : ./run_graph.sh {ds}")
+            st.info(f"Pour dimensionner les nœuds selon PageRank : ./run_graph.sh {ds}")
     with details:
         st.caption("Arêtes orientées ; poids = nombre de trajets enregistrés.")
         st.dataframe(e.head(30),hide_index=True,use_container_width=True)
