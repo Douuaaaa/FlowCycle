@@ -26,6 +26,25 @@ def read(name,**kwargs):
         if name in frame and isinstance(frame[name].dtype,pd.DatetimeTZDtype):
             frame[name]=frame[name].dt.tz_convert("America/New_York").dt.tz_localize(None)
     return frame
+def station_graph_dot(edges, central_ids):
+    """Sous-graphe orienté : seules les liaisons sélectionnées sont affichées."""
+    def quote(value):
+        return json.dumps(str(value),ensure_ascii=False)
+    stations_ids=set(edges.start_station_id) | set(edges.end_station_id)
+    max_weight=max(1,float(edges.weight.max()))
+    lines=['digraph flowcycle {',
+           'graph [rankdir=LR, bgcolor="white", pad="0.3", nodesep="0.45", ranksep="0.65"];',
+           'node [shape=circle, style=filled, fontname="Arial", fontsize=12, color="#16877b", fillcolor="#e3f4f0"];',
+           'edge [color="#64748b", fontcolor="#334155", fontname="Arial", fontsize=11, arrowsize=0.75];']
+    for sid in sorted(stations_ids):
+        style='fillcolor="#16877b", fontcolor="white"' if sid in central_ids else 'fillcolor="#e3f4f0", fontcolor="#143b42"'
+        lines.append(f'{quote(sid)} [label={quote(sid)}, {style}];')
+    for row in edges.itertuples(index=False):
+        weight=int(row.weight)
+        width=1+3*weight/max_weight
+        lines.append(f'{quote(row.start_station_id)} -> {quote(row.end_station_id)} [label={quote(weight)}, penwidth={width:.2f}];')
+    return "\n".join(lines+['}'])
+
 stations=read("stations").sort_values("trips",ascending=False)
 stations["label"]=stations.station_name+" ("+stations.start_station_id+")"
 labels=dict(zip(stations.start_station_id,stations.label))
@@ -120,12 +139,60 @@ elif section=="Streaming":
     if rows: st.bar_chart(pd.DataFrame(rows).groupby("start_station_id").trips.sum().sort_values(ascending=False).head(15))
 elif section=="Graphe":
     st.subheader("Relations entre stations")
-    e=read("edges").sort_values("weight",ascending=False);st.caption("Arêtes orientées ; poids = nombre de trajets enregistrés.")
-    st.dataframe(e.head(30),hide_index=True,use_container_width=True)
+    e=read("edges")
     g=read("graph_metrics")
-    if g.empty: st.info(f"GraphX optionnel : ./run_graph.sh {ds}")
-    else:
-        st.subheader("GraphX — stations centrales (PageRank topologique)");st.bar_chart(g.nlargest(15,"pagerank").set_index("station_id").pagerank);st.dataframe(g.sort_values("pagerank",ascending=False),hide_index=True,use_container_width=True)
+    if e.empty:
+        st.info("Aucune liaison disponible. Exécuter le pipeline Spark.")
+        st.stop()
+    e=e.dropna(subset=["start_station_id","end_station_id","weight"]).copy()
+    e["start_station_id"]=e.start_station_id.astype(str)
+    e["end_station_id"]=e.end_station_id.astype(str)
+    e=e[e.weight>0].sort_values("weight",ascending=False)
+    network,details=st.tabs(["Réseau graphique","Tableau et PageRank"])
+    with network:
+        st.subheader("Réseau orienté des stations")
+        st.caption("Sous-graphe des liaisons les plus fréquentées du jeu complet. Les flèches indiquent le sens du trajet et leur épaisseur représente le volume. Le graphe n'est pas une carte géographique.")
+        ids=sorted(set(e.start_station_id)|set(e.end_station_id))
+        left,right=st.columns([2,1])
+        with left:
+            focus=st.selectbox("Station à explorer",[""]+ids,format_func=lambda x:labels.get(x,x) if x else "Toutes les stations")
+        with right:
+            limit=st.slider("Nombre maximal de liaisons",5,30,12)
+        include_loops=st.checkbox("Inclure les départs et retours à la même station",value=False)
+        selected=e if include_loops else e[e.start_station_id!=e.end_station_id]
+        if focus:
+            selected=selected[(selected.start_station_id==focus)|(selected.end_station_id==focus)]
+        selected=selected.head(limit)
+        if selected.empty:
+            st.info("Aucune liaison ne correspond à ces filtres.")
+        else:
+            central_ids=set() if g.empty else set(g.nlargest(15,"pagerank").station_id.astype(str))
+            shown_ids=set(selected.start_station_id)|set(selected.end_station_id)
+            c=st.columns(3)
+            c[0].metric("Stations affichées",len(shown_ids))
+            c[1].metric("Liaisons affichées",len(selected))
+            c[2].metric("Trajets représentés",f"{int(selected.weight.sum()):,}".replace(","," "))
+            if central_ids:
+                st.caption("Nœuds en vert foncé : stations parmi les 15 premiers scores PageRank calculés par GraphX sur le réseau complet.")
+            try:
+                import graphviz
+                st.graphviz_chart(station_graph_dot(selected,central_ids),use_container_width=True)
+            except ImportError:
+                st.warning("Installer Graphviz dans cet environnement : python -m pip install graphviz")
+            name_rows=[{"Station":sid,"Nom":labels.get(sid,sid)} for sid in sorted(shown_ids)]
+            with st.expander("Identifiants des stations affichées"):
+                st.dataframe(pd.DataFrame(name_rows),hide_index=True,use_container_width=True)
+        if g.empty:
+            st.info(f"Pour calculer la centralité GraphX : ./run_graph.sh {ds}")
+    with details:
+        st.caption("Arêtes orientées ; poids = nombre de trajets enregistrés.")
+        st.dataframe(e.head(30),hide_index=True,use_container_width=True)
+        if g.empty:
+            st.info(f"GraphX optionnel : ./run_graph.sh {ds}")
+        else:
+            st.subheader("GraphX — stations centrales (PageRank topologique)")
+            st.bar_chart(g.nlargest(15,"pagerank").set_index("station_id").pagerank)
+            st.dataframe(g.sort_values("pagerank",ascending=False),hide_index=True,use_container_width=True)
 else:
     st.subheader("Contrôle qualité et reproductibilité")
     c=st.columns(4);c[0].metric("Lignes brutes",q["raw_rows"]);c[1].metric("Trajets valides",q["valid"]);c[2].metric("Rejets",sum(q["rejected"].values()));c[3].metric("Météo manquante",q["missing_weather_trips"])
