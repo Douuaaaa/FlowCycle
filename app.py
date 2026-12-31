@@ -139,6 +139,18 @@ when=st.sidebar.date_input("Période d’analyse",value=(lo,hi),min_value=lo,max
 if not isinstance(when,(tuple,list)) or len(when)!=2: st.stop()
 station=st.sidebar.selectbox("Station de départ",["Toutes"]+stations.start_station_id.tolist(),format_func=lambda x:labels.get(x,x))
 st.sidebar.caption("Filtres : vues historiques, profils, stations et anomalies. Prévision, graphe et qualité portent sur le jeu complet.")
+# Un repère pédagogique par page, valable pour les deux sources de données.
+page_guides={
+    "Vue générale": "Les indicateurs résument les trajets, leur durée et les stations actives. La courbe compare les départs par jour ; les barres identifient les stations de départ les plus fréquentées. Ces agrégats Spark aident à repérer les périodes et stations prioritaires.",
+    "Stations et temporalité": "Le classement compare les stations par nombre de départs et durée moyenne. Les graphiques répartissent les trajets par heure, jour, semaine ou mois pour repérer les pics de demande. Les totaux par jour de semaine dépendent aussi du nombre de jours observés.",
+    "Profils et météo": "Les graphiques comparent les abonnés et occasionnels, les types de vélos et la demande horaire selon la météo. Les moyennes calculées après jointure météo décrivent des associations, sans prouver une causalité.",
+    "Anomalies": "Le percentile 99 signale les trajets particulièrement longs. Le score z absolu ≥ 3 identifie des volumes inhabituels par station et heure active. Ces signaux statistiques nécessitent une vérification : ils ne prouvent pas un incident.",
+    "Prévision": "MLlib utilise une régression Random Forest pour estimer le nombre de trajets par heure. La courbe compare observations, prédictions et référence ; une MAE et une RMSE faibles et un R² élevé indiquent de meilleures estimations sur le test. Le scénario de 24 h suppose une météo constante.",
+    "Streaming": "Spark Structured Streaming rejoue progressivement des trajets historiques provenant de fichiers JSON. Les courbes suivent les trajets et les alertes par micro-lot ; le tableau indique aussi leur temps de traitement. Il s’agit d’une simulation, pas d’un flux Citi Bike en direct ni de Kafka.",
+    "Graphe": "GraphX modélise les stations comme des nœuds et les liaisons orientées comme des arêtes pondérées par le nombre de trajets. Dans le réseau interactif, la taille traduit PageRank (ou le volume s’il manque), la couleur la balance des flux, et l’épaisseur le poids des liaisons.",
+    "Qualité": "Les contrôles PySpark comparent les lignes brutes, les trajets valides, les rejets et la météo manquante. La concordance RDD/DataFrames vérifie les agrégats comparés ; le temps de traitement est mesuré sur le poste local. Zéro rejet ne garantit pas l’absence de toute erreur."
+}
+st.info(page_guides[section])
 if section in ["Vue générale","Stations et temporalité","Profils et météo"]:
     filters=[("date",">=",when[0]),("date","<=",when[1])]
     if station!="Toutes": filters.append(("start_station_id","==",station))
